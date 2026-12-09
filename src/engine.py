@@ -195,21 +195,54 @@ def windows_monitors():
         return sorted(result, key=lambda m:m[-1])
     return monitors
 
-def frames_from(enc,monitors,layout,display,fps,bitrate,cancel):
+
+profiles={
+    'smooth':(30,.085,2200,23,'bicubic'),
+    'stable':(20,.12,1600,23,'bicubic'),
+    'quality':(30,.090,3500,18,'lanczos'),
+}
+
+def video_filter(mode, scaler):
+    prefix=f'scale=1280:720:flags={scaler}'
+    if mode=='fit':
+        return prefix+':force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1'
+    if mode=='fill':
+        return prefix+':force_original_aspect_ratio=increase:force_divisible_by=2,crop=1280:720,setsar=1'
+    if mode=='stretch':
+        return prefix+',setsar=1'
+    raise Reject('Unknown screen fit mode.')
+
+def pace(deadline, last_sent, now, period):
+    if now-deadline>period:
+        return now,True
+    return max(deadline,last_sent+.8*period),False
+
+def calibration_input(fps_arg):
+    colors=('red','lime','cyan','yellow')
+    corner=((0,0),(1216,0),(0,656),(1216,656))
+    boxes=','.join(f'drawbox=x={x}:y={y}:w=64:h=64:color={col}:t=fill' for (x,y),col in zip(corner,colors))
+    outer='drawbox=x=0:y=0:w=1280:h=720:color=white:t=6'
+    inner='drawbox=x=32:y=18:w=1216:h=684:color=gray:t=3'
+    center='drawbox=x=600:y=320:w=80:h=80:color=white:t=3'
+    return ['-re','-f','lavfi','-i',f'color=c=0x292E3B:s=1280x720:r={fps_arg},{boxes},{outer},{inner},{center}']
+
+def frames_from(enc,monitors,layout,display,fps,bitrate,cancel,fit='fit',scaler='bicubic',crf=23):
     _,x,y,width,height,_=display
     if not (320<=width<=7680 and 240<=height<=4320): raise Reject('Display size unsupported.')
     fps_arg=str(fps)
     base=[str(enc),'-nostdin','-loglevel','error']
     if display[-1]=='SYNTHETIC':
         source=['-re','-f','lavfi','-i',f'color=c=black:s=1280x720:r={fps_arg}']
+    elif display[-1]=='CALIBRATION':
+        source=calibration_input(fps_arg)
     else:
         source=['-f','gdigrab','-framerate',fps_arg,'-draw_mouse','1','-offset_x',str(x),'-offset_y',str(y),
                 '-video_size',f'{width}x{height}','-i','desktop']
     params=base+source+['-an','-vf',
-            'scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1',
-            '-c:v','libx264','-threads','2','-preset','superfast','-tune','zerolatency','-profile:v','main','-level:v','3.1',
+            video_filter(fit,scaler),
+            '-c:v','libx264','-crf',str(crf),'-threads','2','-preset','superfast','-tune','zerolatency','-profile:v','main','-level:v','3.1',
             '-pix_fmt','yuv420p','-g',str(fps),'-bf','0','-x264-params','aud=1:repeat-headers=1:scenecut=0:cabac=1',
-            '-maxrate',f'{bitrate}k','-bufsize','700k','-flush_packets','1','-f','h264','pipe:1']
+            '-maxrate',f'{bitrate}k','-bufsize',f'{max(700,bitrate//3) if crf<23 else 700}k','-flush_packets','1','-f','h264','pipe:1']
     q=queue.Queue(6)
     stop=threading.Event()
     with subprocess.Popen(params,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW) as proc:
@@ -281,19 +314,21 @@ def run(args,cancel):
     if not enc.is_file(): raise Reject('Select ffmpeg.exe first.')
     monitors=windows_monitors()
     layout=monitors()
-    display=select_display(layout,args.mode)
-    print('Selected display: '+str(display[-1]),flush=True)
+    calibration=args.calibrate
+    display=(True,0,0,WIDTH,HEIGHT,'CALIBRATION') if calibration else select_display(layout,args.mode)
+    _,x,y,w,h,name=display
+    print(f'Source: {name} ({w}x{h} at {x},{y}); output: {WIDTH}x{HEIGHT}; fit: {args.fit}; profile: {args.preset}; overscan flag: {capability.get("overscanned","unknown")}',flush=True)
     receiver_policy(host,caps(host,7000,'server-info'))
     # Use the sender MAC, as in the tested pilot, for legacy receiver compatibility.
     import uuid
     device=uuid.getnode()
-    fps,lead=(30,.085) if args.preset=='smooth' else (20,.12)
+    fps,lead,bitrate,crf,scaler=profiles[args.preset]
     payload=plistlib.dumps(dict(deviceID=device,sessionID=secrets.randbelow(2**31),
         version=str(capability.get('version','')),latencyMs=int(lead*1000),fpsInfo=[],timestampInfo=[]),
         fmt=plistlib.FMT_BINARY)
     req=(f'POST /stream HTTP/1.1\r\nHost: {host}:7100\r\n'
          f'Content-Type: application/x-apple-binary-plist\r\nContent-Length: {len(payload)}\r\n'
-         f'X-Apple-Device-ID: 0x{device:012x}\r\nUser-Agent: ScreenSwitch/0.1\r\nConnection: keep-alive\r\n\r\n').encode('ascii')
+         f'X-Apple-Device-ID: 0x{device:012x}\r\nUser-Agent: ScreenSwitch/0.2\r\nConnection: keep-alive\r\n\r\n').encode('ascii')
     with socket.create_connection((host,7100),timeout=3) as sock, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
         if cancel.is_set(): return
         sock.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
@@ -304,7 +339,6 @@ def run(args,cancel):
         count=timing=resyncs=0
         max_late=0.
         def stamp(): return int((time.monotonic()-start)*2**32)
-        bitrate=2200 if fps==30 else 1600
         ctl_pending=b''
         ctl_done=False
         def control_reply():
@@ -314,11 +348,11 @@ def run(args,cancel):
             if ctl_done: return False
             ctl_pending+=raw
             if len(ctl_pending)>8192: raise Reject('Unexpected response from Apple TV.')
-            if b'\\r\\n\\r\\n' in ctl_pending or b'\\n\\n' in ctl_pending:
+            if b'\r\n\r\n' in ctl_pending or b'\n\n' in ctl_pending:
                 require_accepted(io.BytesIO(ctl_pending).read)
                 ctl_done=True
                 return True
-            if b'\\n' in ctl_pending and not re.match(rb'^HTTP/1\\.[01] 2\\d\\d(?:[ \\r\\n])',ctl_pending.splitlines()[0]+b' '):
+            if b'\n' in ctl_pending and not re.match(rb'^HTTP/1\.[01] 2\d\d(?:[ \r\n])',ctl_pending.splitlines()[0]+b' '):
                 raise Reject('Apple TV refused the stream.')
             return False
         def service_io():
@@ -357,33 +391,35 @@ def run(args,cancel):
         if cancel.is_set(): return
         # Recheck advertised access settings before sending any desktop pixels.
         receiver_policy(host,caps(host,7000,'server-info'))
-        with contextlib.closing(frames_from(enc,monitors,layout,display,fps,bitrate,cancel)) as frames:
+        with contextlib.closing(frames_from(enc,monitors,layout,display,fps,bitrate,cancel,args.fit,scaler,crf)) as frames:
             first=next(frames,None)
             if not first or cancel.is_set(): return
             config,_=first
             service_io()
             sock.sendall(packet(1,config,stamp(),WIDTH,HEIGHT))
-            print(f'Connected: 720p / {fps} fps. No audio or recording.',flush=True)
+            label='Test pattern only' if calibration else 'No audio or recording'
+            print(f'Connected: 720p / {fps} fps. {label}.',flush=True)
             media_start=time.monotonic()
-            pts_base=media_start-start
+            period=1/fps
+            deadline=media_start
+            last_sent=deadline-period
             try:
                 for i,(c,f) in enumerate(itertools.chain((first,),frames)):
-                    if cancel.is_set(): break
+                    if cancel.is_set() or (calibration and time.monotonic()-media_start>=20): break
                     if c!=config: raise Reject('Video format changed. Restart the stream.')
-                    if monitors()!=layout: raise Reject('Display layout changed. Sharing stopped.')
+                    if not calibration and monitors()!=layout: raise Reject('Display layout changed. Sharing stopped.')
                     service_io()
                     if i%fps==0: sock.sendall(packet(2,b'',0,WIDTH,HEIGHT))
-                    now=time.monotonic()-start
-                    target=pts_base+i/fps
-                    late=now-target
-                    max_late=max(max_late,late)
-                    if late>.05:
-                        pts_base+=late
-                        target=now
-                        resyncs+=1
-                    push_frame(f,target)
+                    now=time.monotonic()
+                    max_late=max(max_late,now-deadline)
+                    target,reset=pace(deadline,last_sent,now,period)
+                    if reset: resyncs+=1
+                    if cancel.wait(max(0,target-time.monotonic())): break
+                    if not calibration and monitors()!=layout: raise Reject('Display layout changed. Sharing stopped.')
+                    last_sent=time.monotonic()
+                    push_frame(f,max(target,last_sent)-start)
                     count+=1
-                    cancel.wait(max(0,media_start+(i+1)/fps-time.monotonic()))
+                    deadline=target+period
             finally:
                 print(f'Frames: {count}; clock replies: {timing}; resyncs: {resyncs}; max sender lateness: {max_late*1000:.1f} ms.',flush=True)
 
@@ -392,8 +428,11 @@ def main():
     parser.add_argument('--host',required=True)
     parser.add_argument('--encoder',default='')
     parser.add_argument('--mode',choices=('extend','mirror'),default='extend')
-    parser.add_argument('--preset',choices=('smooth','stable'),default='smooth')
-    parser.add_argument('--check',action='store_true')
+    parser.add_argument('--preset',choices=tuple(profiles),default='smooth')
+    parser.add_argument('--fit',choices=('fit','fill','stretch'),default='fit')
+    kind=parser.add_mutually_exclusive_group()
+    kind.add_argument('--check',action='store_true')
+    kind.add_argument('--calibrate',action='store_true')
     args=parser.parse_args()
     cancel=threading.Event()
     def listen():

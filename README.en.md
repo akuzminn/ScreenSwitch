@@ -30,6 +30,12 @@ For an extended desktop, open **Settings → System → Display** in Windows and
 - The legacy video connection is not guaranteed to be encrypted, and it does not cryptographically verify the receiver's identity. Do not share sensitive content over this connection. **PIN and password authentication are not supported.** ScreenSwitch does not send desktop frames if it detects that authentication is required or cannot establish the session. Keep AirPlay protection enabled; use an AirPlay client that supports authentication or HDMI if needed.
 - The receiver address, FFmpeg path, and selected quality profile are saved locally in `%LOCALAPPDATA%\ScreenSwitch\settings.txt`. The app does not run a web server. It uses TCP 7000/7100 and UDP 5353 to reach the selected receiver, and local UDP 7010 for timing.
 
+## Picture quality and calibration
+
+- **Вища якість · 30 кадрів/с** (Higher quality, 30 fps) increases the encoding budget to 3.5 Mbps and uses sharper scaling. The output stays at 720p. If Wi-Fi cannot keep up, return to the standard 30 fps profile or try the stable 20 fps profile.
+- Use **Вписати** (Fit) to retain the whole source, **Заповнити** (Fill) to crop the edges, or **Розтягнути** (Stretch) to fill the frame at the cost of changing proportions.
+- **Рамка на 20 с** (20-second test frame) sends a generated 720p border and four coloured corners, not your desktop. If you see the same bars on the test frame, check your monitor’s HDMI scaling and **Settings → Audio & Video → Adjust for AirPlay Overscan** on Apple TV. [Apple’s instructions](https://support.apple.com/en-us/102202). If the test fills the screen but the desktop does not, copy the diagnostics for both runs.
+
 ## Troubleshooting
 
 - **No second display:** Verify that Windows is set to Extend and lists exactly two active displays.

@@ -9,17 +9,19 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("ScreenSwitch")]
-[assembly: System.Reflection.AssemblyVersion("0.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.2.0.0")]
 
 sealed class ScreenSwitch : Form {
     readonly TextBox address = new TextBox(), encoder = new TextBox();
-    readonly ComboBox mode = new ComboBox(), profile = new ComboBox();
+    readonly ComboBox mode = new ComboBox(), profile = new ComboBox(), fit = new ComboBox();
+    readonly Button calibrate = new Button {Text="Рамка на 20 с"};
+    readonly string[] profiles={"smooth","stable","quality"}, fits={"fit","fill","stretch"};
     readonly Button check = new Button {Text="Перевірити"}, start = new Button {Text="Почати показ"},
         stop = new Button {Text="Зупинити"}, choose = new Button {Text="Обрати…"}, copy = new Button {Text="Копіювати діагностику"};
     readonly Label status = new Label();
     readonly TextBox log = new TextBox();
     readonly string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-    readonly string settings = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ScreenSwitch", "settings.txt");
+    readonly string settings = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ScreenSwitch", "settings-v2.txt");
     Process running;
     bool stopping, closing;
     [STAThread] static void Main() {
@@ -35,11 +37,11 @@ sealed class ScreenSwitch : Form {
         MinimumSize=new Size(650,500);
         Size=new Size(730,550);
         BackColor=Color.White;
-        var layout=new TableLayoutPanel {Dock=DockStyle.Fill,Padding=new Padding(22),RowCount=9,ColumnCount=3};
+        var layout=new TableLayoutPanel {Dock=DockStyle.Fill,Padding=new Padding(22),RowCount=10,ColumnCount=3};
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        for(int i=0;i<8;i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for(int i=0;i<9;i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
         Controls.Add(layout);
         var title=LabelText("Показ екрана на Apple TV", true);
@@ -49,24 +51,27 @@ sealed class ScreenSwitch : Form {
         AddRow(layout,2,"IP приставки",address,check);
         AddRow(layout,3,"Екран",mode,null);
         AddRow(layout,4,"Плавність",profile,null);
-        AddRow(layout,5,"FFmpeg",encoder,choose);
+        AddRow(layout,5,"Розмір кадру",fit,null);
+        AddRow(layout,6,"FFmpeg",encoder,choose);
         encoder.ReadOnly=true;
-        mode.DropDownStyle=profile.DropDownStyle=ComboBoxStyle.DropDownList;
+        mode.DropDownStyle=profile.DropDownStyle=fit.DropDownStyle=ComboBoxStyle.DropDownList;
         mode.Items.AddRange(new object[]{"Другий екран Windows","Дублювати основний екран"});
-        profile.Items.AddRange(new object[]{"Плавний · 30 кадрів/с","Стабільний · 20 кадрів/с"});
-        mode.SelectedIndex=profile.SelectedIndex=0;
+        profile.Items.AddRange(new object[]{"Плавний · 30 кадрів/с","Стабільний · 20 кадрів/с","Вища якість · 30 кадрів/с"});
+        fit.Items.AddRange(new object[]{"Вписати без обрізання","Заповнити з обрізанням","Розтягнути без полів"});
+        mode.SelectedIndex=profile.SelectedIndex=fit.SelectedIndex=0;
         var actions=new FlowLayoutPanel {AutoSize=true,Dock=DockStyle.Fill,Margin=new Padding(0,12,0,4)};
-        foreach(Button b in new[]{start,stop,copy}) { b.AutoSize=true; b.Padding=new Padding(6,1,6,1); actions.Controls.Add(b); }
+        foreach(Button b in new[]{start,stop,calibrate,copy}) { b.AutoSize=true; b.Padding=new Padding(6,1,6,1); actions.Controls.Add(b); }
         start.BackColor=Color.FromArgb(226,239,250);
-        layout.Controls.Add(actions,0,6); layout.SetColumnSpan(actions,3);
+        layout.Controls.Add(actions,0,7); layout.SetColumnSpan(actions,3);
         status.AutoSize=true; status.Margin=new Padding(3,4,3,8);
         status.Text="Показ вимкнено. Для перевірки IP зображення не передається.";
-        layout.Controls.Add(status,0,7); layout.SetColumnSpan(status,3);
+        layout.Controls.Add(status,0,8); layout.SetColumnSpan(status,3);
         log.Multiline=true; log.ReadOnly=true; log.Dock=DockStyle.Fill; log.ScrollBars=ScrollBars.Vertical;
         log.BackColor=Color.FromArgb(247,248,250);
-        layout.Controls.Add(log,0,8); layout.SetColumnSpan(log,3);
+        layout.Controls.Add(log,0,9); layout.SetColumnSpan(log,3);
         check.Click+=(s,e)=>Launch(true);
         start.Click+=(s,e)=>Launch(false);
+        calibrate.Click+=(s,e)=>Launch(false,true);
         stop.Click+=(s,e)=>Stop();
         copy.Click+=(s,e)=> { if(log.TextLength>0) try { Clipboard.SetText(log.Text); } catch { MessageBox.Show("Не вдалося відкрити буфер обміну."); } };
         choose.Click+=(s,e)=> {
@@ -92,10 +97,11 @@ sealed class ScreenSwitch : Form {
     }
     void LoadSettings(){
         try {
-            var s=File.ReadAllLines(settings);
+            var s=File.ReadAllLines(File.Exists(settings)?settings:Path.Combine(Path.GetDirectoryName(settings),"settings.txt"));
             if(s.Length>0) address.Text=s[0];
             if(s.Length>1 && File.Exists(s[1])) encoder.Text=s[1];
-            if(s.Length>2 && s[2]=="stable") profile.SelectedIndex=1;
+            if(s.Length>2) profile.SelectedIndex=Math.Max(0,Array.IndexOf(profiles,s[2]));
+            if(s.Length>3) fit.SelectedIndex=Math.Max(0,Array.IndexOf(fits,s[3]));
         } catch(IOException) {} catch(UnauthorizedAccessException) {}
         var bundled=Path.Combine(baseDir,"ffmpeg.exe");
         if(encoder.TextLength==0 && File.Exists(bundled)) encoder.Text=bundled;
@@ -103,7 +109,7 @@ sealed class ScreenSwitch : Form {
     void Save(){
         try {
             Directory.CreateDirectory(Path.GetDirectoryName(settings));
-            File.WriteAllLines(settings,new[]{address.Text.Trim(),encoder.Text,profile.SelectedIndex==1?"stable":"smooth"});
+            File.WriteAllLines(settings,new[]{address.Text.Trim(),encoder.Text,profiles[profile.SelectedIndex],fits[fit.SelectedIndex]});
         } catch(IOException) {} catch(UnauthorizedAccessException) {}
     }
     static bool PrivateIP(string s,out IPAddress ip){
@@ -112,24 +118,24 @@ sealed class ScreenSwitch : Form {
         return b[0]==10 || (b[0]==172 && b[1]>=16 && b[1]<=31) || (b[0]==192 && b[1]==168);
     }
     void Busy(bool busy){
-        start.Enabled=check.Enabled=choose.Enabled=address.Enabled=mode.Enabled=profile.Enabled=!busy;
+        start.Enabled=check.Enabled=choose.Enabled=address.Enabled=mode.Enabled=profile.Enabled=fit.Enabled=calibrate.Enabled=!busy;
         stop.Enabled=busy;
     }
-    void Launch(bool test){
+    void Launch(bool test,bool pattern=false){
         if(running!=null) return;
         IPAddress ip;
         if(!PrivateIP(address.Text.Trim(),out ip)){status.Text="Введи локальну IPv4-адресу з налаштувань Apple TV.";return;}
         string worker=Path.Combine(baseDir,"ScreenSwitch.Engine.exe");
         if(!File.Exists(worker)){status.Text="Не знайдено компонент програми. Розпакуй весь ZIP в одну папку.";return;}
         if(!test && !File.Exists(encoder.Text)){status.Text="Спочатку обери ffmpeg.exe.";return;}
-        if(!test && MessageBox.Show(this,mode.SelectedIndex==0
+        if(!test && !pattern && MessageBox.Show(this,mode.SelectedIndex==0
             ?"Показати лише другий екран Windows? Переконайся, що на ньому немає приватних даних."
             :"Показати весь основний екран Windows, включно зі сповіщеннями?",
             "Підтвердження показу",MessageBoxButtons.OKCancel,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.OK) return;
         Save(); log.Clear(); stopping=false;
         var p=new Process {StartInfo=new ProcessStartInfo(worker) {
             Arguments="--host "+ip+" --mode "+(mode.SelectedIndex==0?"extend":"mirror")+" --preset "+
-                (profile.SelectedIndex==1?"stable":"smooth")+(test?" --check":" --encoder \""+encoder.Text+"\""),
+                profiles[profile.SelectedIndex]+" --fit "+fits[fit.SelectedIndex]+(test?" --check":" --encoder \""+encoder.Text+"\"")+(pattern?" --calibrate":""),
             WorkingDirectory=baseDir,UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,
             StandardOutputEncoding=Encoding.UTF8
         }};
@@ -141,7 +147,7 @@ sealed class ScreenSwitch : Form {
             BeginInvoke((Action)(()=> {
                 if(running!=p) return;
                 Append(e.Data);
-                if(!stopping && e.Data.StartsWith("Connected:")) status.Text="Триває показ. Кнопка «Зупинити» завершує сеанс.";
+                if(!stopping && e.Data.StartsWith("Connected:")) status.Text=pattern?"Тестова рамка: мають бути видні всі чотири кольорові кути.":"Триває показ. Кнопка «Зупинити» завершує сеанс.";
             }));
         };
         p.BeginOutputReadLine();
