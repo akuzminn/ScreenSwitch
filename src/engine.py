@@ -199,7 +199,7 @@ def windows_monitors():
 profiles={
     'smooth':(30,.085,2200,23,'bicubic'),
     'stable':(20,.12,1600,23,'bicubic'),
-    'quality':(30,.090,3500,18,'lanczos'),
+    'quality':(30,.090,2500,21,'bicubic'),
 }
 
 def video_filter(mode, scaler):
@@ -242,7 +242,7 @@ def frames_from(enc,monitors,layout,display,fps,bitrate,cancel,fit='fit',scaler=
             video_filter(fit,scaler),
             '-c:v','libx264','-crf',str(crf),'-threads','2','-preset','superfast','-tune','zerolatency','-profile:v','main','-level:v','3.1',
             '-pix_fmt','yuv420p','-g',str(fps),'-bf','0','-x264-params','aud=1:repeat-headers=1:scenecut=0:cabac=1',
-            '-maxrate',f'{bitrate}k','-bufsize',f'{max(700,bitrate//3) if crf<23 else 700}k','-flush_packets','1','-f','h264','pipe:1']
+            '-maxrate',f'{bitrate}k','-bufsize','700k','-flush_packets','1','-f','h264','pipe:1']
     q=queue.Queue(6)
     stop=threading.Event()
     with subprocess.Popen(params,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW) as proc:
@@ -328,7 +328,7 @@ def run(args,cancel):
         fmt=plistlib.FMT_BINARY)
     req=(f'POST /stream HTTP/1.1\r\nHost: {host}:7100\r\n'
          f'Content-Type: application/x-apple-binary-plist\r\nContent-Length: {len(payload)}\r\n'
-         f'X-Apple-Device-ID: 0x{device:012x}\r\nUser-Agent: ScreenSwitch/0.2\r\nConnection: keep-alive\r\n\r\n').encode('ascii')
+         f'X-Apple-Device-ID: 0x{device:012x}\r\nUser-Agent: ScreenSwitch/0.2.1\r\nConnection: keep-alive\r\n\r\n').encode('ascii')
     with socket.create_connection((host,7100),timeout=3) as sock, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
         if cancel.is_set(): return
         sock.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)

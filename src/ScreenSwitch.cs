@@ -9,7 +9,7 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("ScreenSwitch")]
-[assembly: System.Reflection.AssemblyVersion("0.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.2.1.0")]
 
 sealed class ScreenSwitch : Form {
     readonly TextBox address = new TextBox(), encoder = new TextBox();
@@ -30,7 +30,7 @@ sealed class ScreenSwitch : Form {
         Application.Run(new ScreenSwitch());
     }
     ScreenSwitch() {
-        Text="ScreenSwitch · Apple TV 2";
+        Text="ScreenSwitch 0.2.1 · Apple TV 2";
         Font=new Font("Segoe UI",10);
         AutoScaleMode=AutoScaleMode.Font;
         StartPosition=FormStartPosition.CenterScreen;

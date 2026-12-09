@@ -9,6 +9,9 @@ class VideoSettingsTests(unittest.TestCase):
         self.assertEqual(profiles['stable'][:3],(20,.12,1600))
         self.assertEqual(profiles['quality'][0],30)
         self.assertGreater(profiles['quality'][2],profiles['smooth'][2])
+        self.assertLessEqual(profiles['quality'][2],2500)
+        self.assertEqual(profiles['quality'][4],profiles['smooth'][4])
+        self.assertLess(profiles['quality'][3],profiles['smooth'][3])
     def test_centered_fill_crops_instead_of_padding(self):
         self.assertIn('decrease',video_filter('fit','bicubic'))
         self.assertIn('pad=1280:720:(ow-iw)/2:(oh-ih)/2',video_filter('fit','bicubic'))

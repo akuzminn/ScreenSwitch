@@ -1,9 +1,7 @@
 ## Українською
 
-Додано профіль вищої якості 720p/30, вирівняно інтервали відправлення кадрів після затримок, додано три режими масштабування й тестову рамку на 20 секунд. Стабільні профілі 20/30 кадрів/с збережено. Рамка не захоплює робочий стіл.
-
-Пройшли автоматичні тести Windows. Геометрія рамки й режими масштабування перевірені на синтетичних кадрах. Результат на конкретному моніторі залежить також від його HDMI-масштабування та налаштувань Apple TV.
+Полегшено профіль «Вища якість · 30 кадрів/с»: до 2,5 Мбіт/с замість 3,5, менший буфер кодувальника і легше масштабування. Стандартний 720p/30, стабільний 720p/20 та тестова рамка не змінені. Якість і плавність на конкретному Wi-Fi потрібно перевіряти наживо.
 
 ## English
 
-Adds a higher-quality 720p/30 profile, smoother sender pacing after a stall, three display fit modes, and a 20-second test frame that does not capture the desktop. The standard 20/30 fps profiles are still available. Screen output remains 720p, without audio. Requires separate FFmpeg.
+Reduces the Higher Quality preset's bitrate ceiling from 3.5 to 2.5 Mbps, shrinks the encoder buffer, and uses lighter scaling. The standard 30 fps and stable 20 fps presets and calibration frame are unchanged. The output stays at 720p; on-device smoothness still depends on the network and receiver.
