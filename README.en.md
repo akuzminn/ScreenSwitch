@@ -32,6 +32,8 @@ For an extended desktop, open **Settings → System → Display** in Windows and
 
 ## Picture quality and calibration
 
+- **Мінімальна затримка · тест** (Minimum delay, experimental) sends completed frames without normally waiting for the next frame and uses less playout lead. If it stutters, switch back to Quick Response or Smooth.
+
 - **Швидка реакція · 30 кадрів/с** (Quick response, 30 fps) uses smaller buffers and faster encoding, replacing stale raw frames before encoding when the sender cannot keep up. Picture detail is lower. Switch back to Smooth if playback stutters. Total latency also depends on the network and receiver.
 
 - **Вища якість · 30 кадрів/с** (Higher quality, 30 fps) increases the encoding budget to 2.5 Mbps and uses lighter scaling than v0.2.0. The output stays at 720p. If Wi-Fi cannot keep up, return to the standard 30 fps profile or try the stable 20 fps profile.

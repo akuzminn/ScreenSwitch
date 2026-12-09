@@ -199,6 +199,7 @@ def windows_monitors():
 profiles={
     'smooth':(30,.085,2200,23,'bicubic'),
     'quick':(30,.050,1650,24,'fast_bilinear'),
+    'instant':(30,.032,1650,24,'fast_bilinear'),
     'stable':(20,.12,1600,23,'bicubic'),
     'quality':(30,.090,2500,21,'bicubic'),
 }
@@ -323,7 +324,58 @@ def encoder_process(input_args,base,source,video,encode,out,fps,quick):
             if mailbox is not None:
                 print(f'Raw frames replaced before encoding: {mailbox.overwrites}.',flush=True)
 
-def frames_from(enc,monitors,layout,display,fps,bitrate,cancel,fit='fit',scaler='bicubic',crf=23,quick=False):
+
+def pes_frames(stream,pid=256):
+    """Yield Annex B access units from a local FFmpeg MPEG-TS pipe.
+
+    The muxer writes a PES per video frame and includes its length when it
+    fits. Larger PES packets legally use zero length; only those need to
+    wait for the start of the following unit.
+    """
+    packet_size=188
+    data=bytearray()
+    expected=None
+    active=False
+    def payload(buf):
+        if len(buf)<9 or buf[:3]!=b'\x00\x00\x01' or not 0xe0<=buf[3]<=0xef:
+            raise ValueError('Invalid video PES')
+        offset=9+buf[8]
+        if offset>=len(buf): raise ValueError('Missing video PES payload')
+        return bytes(buf[offset:])
+    while True:
+        packet=stream.read(packet_size)
+        if not packet:
+            if active and data:
+                if expected is None and len(data)>=9: yield payload(data)
+                else: raise ValueError('Truncated video PES')
+            return
+        if len(packet)!=packet_size or packet[0]!=0x47: raise ValueError('Invalid local MPEG-TS packet')
+        if (((packet[1]&0x1f)<<8)|packet[2])!=pid: continue
+        if packet[1]&0x80 or packet[3]&0xc0: raise ValueError('Corrupt local video packet')
+        mode=(packet[3]>>4)&3
+        if mode not in (1,3): continue
+        offset=4 if mode==1 else 5+packet[4]
+        if offset>=packet_size: raise ValueError('Invalid local MPEG-TS payload')
+        if packet[1]&0x40:
+            if active and data:
+                if expected is not None or len(data)<9: raise ValueError('Truncated video PES')
+                yield payload(data)
+            data.clear()
+            expected=None
+            active=True
+        if not active: continue
+        data.extend(packet[offset:])
+        if len(data)>1024*1024: raise ValueError('Oversize video PES')
+        if expected is None and len(data)>=6:
+            length=(data[4]<<8)|data[5]
+            if length: expected=length+6
+        if expected is not None and len(data)>=expected:
+            frame=payload(data[:expected])
+            active=False
+            data.clear()
+            yield frame
+
+def frames_from(enc,monitors,layout,display,fps,bitrate,cancel,fit='fit',scaler='bicubic',crf=23,quick=False,direct=False):
     _,x,y,width,height,_=display
     if not (320<=width<=7680 and 240<=height<=4320): raise Reject('Display size unsupported.')
     fps_arg=str(fps)
@@ -341,7 +393,7 @@ def frames_from(enc,monitors,layout,display,fps,bitrate,cancel,fit='fit',scaler=
             '-preset','ultrafast' if quick else 'superfast','-tune','zerolatency','-profile:v','main','-level:v','3.1',
             '-pix_fmt','yuv420p','-g',str(fps),'-bf','0','-x264-params','aud=1:repeat-headers=1:scenecut=0:cabac=1',
             '-maxrate',f'{bitrate}k','-bufsize','300k' if quick else '700k']
-    out=['-flush_packets','1','-f','h264','pipe:1']
+    out=['-flush_packets','1','-muxdelay','0','-muxpreload','0','-omit_video_pes_length','0','-streamid','0:256','-f','mpegts','pipe:1'] if direct else ['-flush_packets','1','-f','h264','pipe:1']
     q=queue.Queue(packet_queue_size(quick))
     stop=threading.Event()
     with encoder_process(input_args,base,source,video,encode,out,fps,quick) as proc:
@@ -354,6 +406,10 @@ def frames_from(enc,monitors,layout,display,fps,bitrate,cancel,fit='fit',scaler=
             pat=re.compile(rb'\x00\x00(?:\x00)?\x01\x09')
             buf=b''
             try:
+                if direct:
+                    for frame in pes_frames(proc.stdout):
+                        if not emit(frame): break
+                    return
                 while not stop.is_set():
                     chunk=proc.stdout.read1(16384)
                     if not chunk:
@@ -422,13 +478,14 @@ def run(args,cancel):
     import uuid
     device=uuid.getnode()
     fps,lead,bitrate,crf,scaler=profiles[args.preset]
-    quick=args.preset=='quick'
+    direct=args.preset=='instant'
+    quick=args.preset in ('quick','instant')
     payload=plistlib.dumps(dict(deviceID=device,sessionID=secrets.randbelow(2**31),
         version=str(capability.get('version','')),latencyMs=int(lead*1000),fpsInfo=[],timestampInfo=[]),
         fmt=plistlib.FMT_BINARY)
     req=(f'POST /stream HTTP/1.1\r\nHost: {host}:7100\r\n'
          f'Content-Type: application/x-apple-binary-plist\r\nContent-Length: {len(payload)}\r\n'
-         f'X-Apple-Device-ID: 0x{device:012x}\r\nUser-Agent: ScreenSwitch/0.3\r\nConnection: keep-alive\r\n\r\n').encode('ascii')
+         f'X-Apple-Device-ID: 0x{device:012x}\r\nUser-Agent: ScreenSwitch/0.3.1\r\nConnection: keep-alive\r\n\r\n').encode('ascii')
     with socket.create_connection((host,7100),timeout=3) as sock, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
         if cancel.is_set(): return
         sock.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
@@ -497,7 +554,7 @@ def run(args,cancel):
         if cancel.is_set(): return
         # Recheck advertised access settings before sending any desktop pixels.
         receiver_policy(host,caps(host,7000,'server-info'))
-        with contextlib.closing(frames_from(enc,monitors,layout,display,fps,bitrate,cancel,args.fit,scaler,crf,quick)) as frames:
+        with contextlib.closing(frames_from(enc,monitors,layout,display,fps,bitrate,cancel,args.fit,scaler,crf,quick,direct)) as frames:
             first=next(frames,None)
             if not first or cancel.is_set(): return
             config,_=first
