@@ -32,6 +32,8 @@ For an extended desktop, open **Settings → System → Display** in Windows and
 
 ## Picture quality and calibration
 
+- **Швидка реакція · 30 кадрів/с** (Quick response, 30 fps) uses smaller buffers and faster encoding, replacing stale raw frames before encoding when the sender cannot keep up. Picture detail is lower. Switch back to Smooth if playback stutters. Total latency also depends on the network and receiver.
+
 - **Вища якість · 30 кадрів/с** (Higher quality, 30 fps) increases the encoding budget to 2.5 Mbps and uses lighter scaling than v0.2.0. The output stays at 720p. If Wi-Fi cannot keep up, return to the standard 30 fps profile or try the stable 20 fps profile.
 - Use **Вписати** (Fit) to retain the whole source, **Заповнити** (Fill) to crop the edges, or **Розтягнути** (Stretch) to fill the frame at the cost of changing proportions.
 - **Рамка на 20 с** (20-second test frame) sends a generated 720p border and four coloured corners, not your desktop. If you see the same bars on the test frame, check your monitor’s HDMI scaling and **Settings → Audio & Video → Adjust for AirPlay Overscan** on Apple TV. [Apple’s instructions](https://support.apple.com/en-us/102202). If the test fills the screen but the desktop does not, copy the diagnostics for both runs.

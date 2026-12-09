@@ -198,6 +198,7 @@ def windows_monitors():
 
 profiles={
     'smooth':(30,.085,2200,23,'bicubic'),
+    'quick':(30,.050,1650,24,'fast_bilinear'),
     'stable':(20,.12,1600,23,'bicubic'),
     'quality':(30,.090,2500,21,'bicubic'),
 }
@@ -226,7 +227,103 @@ def calibration_input(fps_arg):
     center='drawbox=x=600:y=320:w=80:h=80:color=white:t=3'
     return ['-re','-f','lavfi','-i',f'color=c=0x292E3B:s=1280x720:r={fps_arg},{boxes},{outer},{inner},{center}']
 
-def frames_from(enc,monitors,layout,display,fps,bitrate,cancel,fit='fit',scaler='bicubic',crf=23):
+
+class LatestFrame:
+    """A mailbox for independent raw frames. Replacing one cannot break H.264."""
+    def __init__(self):
+        self._ready=threading.Condition()
+        self._frame=None
+        self._closed=False
+        self.overwrites=0
+
+    def put(self,frame):
+        with self._ready:
+            if self._closed: return
+            if self._frame is not None: self.overwrites+=1
+            self._frame=frame
+            self._ready.notify()
+
+    def take(self,timeout):
+        with self._ready:
+            self._ready.wait_for(lambda: self._closed or self._frame is not None,timeout)
+            frame=self._frame
+            self._frame=None
+            return frame
+
+    def close(self):
+        with self._ready:
+            self._closed=True
+            self._ready.notify_all()
+
+    @property
+    def closed(self):
+        with self._ready:
+            return self._closed
+
+def read_raw_frame(stream,size):
+    data=stream.read(size)
+    return data if len(data)==size else None
+
+def packet_queue_size(quick):
+    return 1 if quick else 6
+
+@contextlib.contextmanager
+def encoder_process(input_args,base,source,video,encode,out,fps,quick):
+    quiet=dict(stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+    with contextlib.ExitStack() as stack:
+        cap=None
+        if quick:
+            cap=stack.enter_context(subprocess.Popen(
+                base+source+['-an','-vf',video,'-pix_fmt','yuv420p','-fps_mode','passthrough','-flush_packets','1','-f','rawvideo','pipe:1'],
+                stdout=subprocess.PIPE,**quiet))
+            stack.callback(lambda: cap.kill() if cap.poll() is None else None)
+            input_args=['-f','rawvideo','-pixel_format','yuv420p','-video_size',f'{WIDTH}x{HEIGHT}','-framerate',str(fps),'-i','pipe:0']
+        proc=stack.enter_context(subprocess.Popen(
+            base+input_args+encode+out,stdin=subprocess.PIPE if quick else None,stdout=subprocess.PIPE,**quiet))
+        mailbox=None
+        threads=[]
+        try:
+            if quick:
+                mailbox=LatestFrame()
+                def collect():
+                    try:
+                        while not mailbox.closed:
+                            frame=read_raw_frame(cap.stdout,WIDTH*HEIGHT*3//2)
+                            if frame is None: break
+                            mailbox.put((time.monotonic(),frame))
+                    except OSError: pass
+                    finally: mailbox.close()
+                def feed():
+                    # Discard stale raw frames before encoding, never encoded frames.
+                    try:
+                        while True:
+                            pair=mailbox.take(.1)
+                            if pair is None:
+                                if mailbox.closed: break
+                                continue
+                            ts,frame=pair
+                            if time.monotonic()-ts<=.12:
+                                proc.stdin.write(frame)
+                                proc.stdin.flush()
+                    except (BrokenPipeError,OSError): pass
+                    finally:
+                        try: proc.stdin.close()
+                        except OSError: pass
+                for f in (collect,feed):
+                    t=threading.Thread(target=f,daemon=True)
+                    threads.append(t);t.start()
+            yield proc
+        finally:
+            if mailbox is not None: mailbox.close()
+            for child in (proc,cap):
+                if child is not None and child.poll() is None:
+                    try: child.kill()
+                    except OSError: pass
+            for t in threads: t.join(timeout=1)
+            if mailbox is not None:
+                print(f'Raw frames replaced before encoding: {mailbox.overwrites}.',flush=True)
+
+def frames_from(enc,monitors,layout,display,fps,bitrate,cancel,fit='fit',scaler='bicubic',crf=23,quick=False):
     _,x,y,width,height,_=display
     if not (320<=width<=7680 and 240<=height<=4320): raise Reject('Display size unsupported.')
     fps_arg=str(fps)
@@ -238,14 +335,16 @@ def frames_from(enc,monitors,layout,display,fps,bitrate,cancel,fit='fit',scaler=
     else:
         source=['-f','gdigrab','-framerate',fps_arg,'-draw_mouse','1','-offset_x',str(x),'-offset_y',str(y),
                 '-video_size',f'{width}x{height}','-i','desktop']
-    params=base+source+['-an','-vf',
-            video_filter(fit,scaler),
-            '-c:v','libx264','-crf',str(crf),'-threads','2','-preset','superfast','-tune','zerolatency','-profile:v','main','-level:v','3.1',
+    video=video_filter(fit,scaler)
+    input_args=source+['-an','-vf',video]
+    encode=['-an','-c:v','libx264','-crf',str(crf),'-threads','2',
+            '-preset','ultrafast' if quick else 'superfast','-tune','zerolatency','-profile:v','main','-level:v','3.1',
             '-pix_fmt','yuv420p','-g',str(fps),'-bf','0','-x264-params','aud=1:repeat-headers=1:scenecut=0:cabac=1',
-            '-maxrate',f'{bitrate}k','-bufsize','700k','-flush_packets','1','-f','h264','pipe:1']
-    q=queue.Queue(6)
+            '-maxrate',f'{bitrate}k','-bufsize','300k' if quick else '700k']
+    out=['-flush_packets','1','-f','h264','pipe:1']
+    q=queue.Queue(packet_queue_size(quick))
     stop=threading.Event()
-    with subprocess.Popen(params,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+    with encoder_process(input_args,base,source,video,encode,out,fps,quick) as proc:
         def emit(x):
             while not stop.is_set():
                 try: q.put(x,timeout=.15); return True
@@ -323,15 +422,19 @@ def run(args,cancel):
     import uuid
     device=uuid.getnode()
     fps,lead,bitrate,crf,scaler=profiles[args.preset]
+    quick=args.preset=='quick'
     payload=plistlib.dumps(dict(deviceID=device,sessionID=secrets.randbelow(2**31),
         version=str(capability.get('version','')),latencyMs=int(lead*1000),fpsInfo=[],timestampInfo=[]),
         fmt=plistlib.FMT_BINARY)
     req=(f'POST /stream HTTP/1.1\r\nHost: {host}:7100\r\n'
          f'Content-Type: application/x-apple-binary-plist\r\nContent-Length: {len(payload)}\r\n'
-         f'X-Apple-Device-ID: 0x{device:012x}\r\nUser-Agent: ScreenSwitch/0.2.1\r\nConnection: keep-alive\r\n\r\n').encode('ascii')
+         f'X-Apple-Device-ID: 0x{device:012x}\r\nUser-Agent: ScreenSwitch/0.3\r\nConnection: keep-alive\r\n\r\n').encode('ascii')
     with socket.create_connection((host,7100),timeout=3) as sock, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
         if cancel.is_set(): return
         sock.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+        if quick:
+            sock.setsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF,32*1024)
+            sock.settimeout(.5)
         udp.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
         udp.bind((sock.getsockname()[0],7010))
         udp.setblocking(False)
@@ -369,7 +472,10 @@ def run(args,cancel):
                     positive=True
             return positive
         def push_frame(data,pts):
-            sock.sendall(packet(0,data,int((pts+lead)*2**32),WIDTH,HEIGHT))
+            try:
+                sock.sendall(packet(0,data,int((pts+lead)*2**32),WIDTH,HEIGHT))
+            except TimeoutError:
+                raise Reject('The receiver or network is not reading video fast enough. Try Smooth or wired Ethernet.') from None
         placeholder=(True,0,0,WIDTH,HEIGHT,'SYNTHETIC')
         with contextlib.closing(frames_from(enc,monitors,layout,placeholder,fps,bitrate,cancel)) as warmup:
             first=next(warmup,None)
@@ -391,7 +497,7 @@ def run(args,cancel):
         if cancel.is_set(): return
         # Recheck advertised access settings before sending any desktop pixels.
         receiver_policy(host,caps(host,7000,'server-info'))
-        with contextlib.closing(frames_from(enc,monitors,layout,display,fps,bitrate,cancel,args.fit,scaler,crf)) as frames:
+        with contextlib.closing(frames_from(enc,monitors,layout,display,fps,bitrate,cancel,args.fit,scaler,crf,quick)) as frames:
             first=next(frames,None)
             if not first or cancel.is_set(): return
             config,_=first

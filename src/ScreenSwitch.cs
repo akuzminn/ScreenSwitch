@@ -9,13 +9,13 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("ScreenSwitch")]
-[assembly: System.Reflection.AssemblyVersion("0.2.1.0")]
+[assembly: System.Reflection.AssemblyVersion("0.3.0.0")]
 
 sealed class ScreenSwitch : Form {
     readonly TextBox address = new TextBox(), encoder = new TextBox();
     readonly ComboBox mode = new ComboBox(), profile = new ComboBox(), fit = new ComboBox();
     readonly Button calibrate = new Button {Text="Рамка на 20 с"};
-    readonly string[] profiles={"smooth","stable","quality"}, fits={"fit","fill","stretch"};
+    readonly string[] profiles={"smooth","stable","quality","quick"}, fits={"fit","fill","stretch"};
     readonly Button check = new Button {Text="Перевірити"}, start = new Button {Text="Почати показ"},
         stop = new Button {Text="Зупинити"}, choose = new Button {Text="Обрати…"}, copy = new Button {Text="Копіювати діагностику"};
     readonly Label status = new Label();
@@ -30,7 +30,7 @@ sealed class ScreenSwitch : Form {
         Application.Run(new ScreenSwitch());
     }
     ScreenSwitch() {
-        Text="ScreenSwitch 0.2.1 · Apple TV 2";
+        Text="ScreenSwitch 0.3 · Apple TV 2";
         Font=new Font("Segoe UI",10);
         AutoScaleMode=AutoScaleMode.Font;
         StartPosition=FormStartPosition.CenterScreen;
@@ -56,7 +56,7 @@ sealed class ScreenSwitch : Form {
         encoder.ReadOnly=true;
         mode.DropDownStyle=profile.DropDownStyle=fit.DropDownStyle=ComboBoxStyle.DropDownList;
         mode.Items.AddRange(new object[]{"Другий екран Windows","Дублювати основний екран"});
-        profile.Items.AddRange(new object[]{"Плавний · 30 кадрів/с","Стабільний · 20 кадрів/с","Вища якість · 30 кадрів/с"});
+        profile.Items.AddRange(new object[]{"Плавний · 30 кадрів/с","Стабільний · 20 кадрів/с","Вища якість · 30 кадрів/с","Швидка реакція · 30 кадрів/с"});
         fit.Items.AddRange(new object[]{"Вписати без обрізання","Заповнити з обрізанням","Розтягнути без полів"});
         mode.SelectedIndex=profile.SelectedIndex=fit.SelectedIndex=0;
         var actions=new FlowLayoutPanel {AutoSize=true,Dock=DockStyle.Fill,Margin=new Padding(0,12,0,4)};
