@@ -1,7 +1,7 @@
 import io, struct, sys, unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
-from engine import private_host, select_display, require_accepted, allowed, packet, Reject, dns_airplay
+from engine import private_host, select_display, require_accepted, allowed, packet, Reject, dns_airplay, timing_request
 
 class EngineTests(unittest.TestCase):
     def test_local_ipv4_only(self):
@@ -33,6 +33,12 @@ class EngineTests(unittest.TestCase):
     def test_pin_and_restricted_access_fail_closed(self):
         for item in [{'flags':'0x8'}, {'flags':'0x44','acl':'1'}, {'flags':'0x44','act':'2'}, {'flags':'0x44','sf':'0x80'}]:
             with self.assertRaises(Reject): allowed({'model':'AppleTV2,1',**item})
+    def test_clock_confirmation_must_come_from_receiver(self):
+        host='192.168.1.2'; ping=b'\x23'+bytes(47)
+        self.assertTrue(timing_request(host,ping,(host,7011)))
+        self.assertFalse(timing_request(host,ping,(host,7010)))
+        self.assertFalse(timing_request(host,ping,('192.168.1.3',7011)))
+        self.assertFalse(timing_request(host,ping[:-1],(host,7011)))
     def test_packet_layout(self):
         frame=packet(0,b'abc',32,1280,720)
         self.assertEqual(len(frame),131)

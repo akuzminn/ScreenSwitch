@@ -1,7 +1,10 @@
 """Windows Apple TV 2 video sender, derived from the ScreenSwitch pilot."""
 import argparse
+import contextlib
 import ctypes
+import io
 import ipaddress
+import itertools
 import plistlib
 import queue
 import re
@@ -195,8 +198,14 @@ def windows_monitors():
 def frames_from(enc,monitors,layout,display,fps,bitrate,cancel):
     _,x,y,width,height,_=display
     if not (320<=width<=7680 and 240<=height<=4320): raise Reject('Display size unsupported.')
-    params=[str(enc),'-nostdin','-loglevel','error','-f','gdigrab','-framerate',str(fps),
-            '-draw_mouse','1','-offset_x',str(x),'-offset_y',str(y),'-video_size',f'{width}x{height}','-i','desktop','-an','-vf',
+    fps_arg=str(fps)
+    base=[str(enc),'-nostdin','-loglevel','error']
+    if display[-1]=='SYNTHETIC':
+        source=['-re','-f','lavfi','-i',f'color=c=black:s=1280x720:r={fps_arg}']
+    else:
+        source=['-f','gdigrab','-framerate',fps_arg,'-draw_mouse','1','-offset_x',str(x),'-offset_y',str(y),
+                '-video_size',f'{width}x{height}','-i','desktop']
+    params=base+source+['-an','-vf',
             'scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1',
             '-c:v','libx264','-threads','2','-preset','superfast','-tune','zerolatency','-profile:v','main','-level:v','3.1',
             '-pix_fmt','yuv420p','-g',str(fps),'-bf','0','-x264-params','aud=1:repeat-headers=1:scenecut=0:cabac=1',
@@ -256,6 +265,9 @@ def frames_from(enc,monitors,layout,display,fps,bitrate,cancel):
             t.join(timeout=2)
 
 
+def timing_request(host,packet,address):
+    return address==(host,7011) and len(packet)==48 and packet[0] in (0x1b,0x23)
+
 def run(args,cancel):
     host=private_host(args.host)
     receiver_policy(host,caps(host,7000,'server-info'))
@@ -292,33 +304,74 @@ def run(args,cancel):
         count=timing=resyncs=0
         max_late=0.
         def stamp(): return int((time.monotonic()-start)*2**32)
-        with __import__('contextlib').closing(frames_from(enc,monitors,layout,display,fps,2200 if fps==30 else 1600,cancel)) as frames:
+        bitrate=2200 if fps==30 else 1600
+        ctl_pending=b''
+        ctl_done=False
+        def control_reply():
+            nonlocal ctl_pending,ctl_done
+            raw=sock.recv(1024)
+            if not raw: raise Reject('Apple TV ended the stream.')
+            if ctl_done: return False
+            ctl_pending+=raw
+            if len(ctl_pending)>8192: raise Reject('Unexpected response from Apple TV.')
+            if b'\\r\\n\\r\\n' in ctl_pending or b'\\n\\n' in ctl_pending:
+                require_accepted(io.BytesIO(ctl_pending).read)
+                ctl_done=True
+                return True
+            if b'\\n' in ctl_pending and not re.match(rb'^HTTP/1\\.[01] 2\\d\\d(?:[ \\r\\n])',ctl_pending.splitlines()[0]+b' '):
+                raise Reject('Apple TV refused the stream.')
+            return False
+        def service_io():
+            nonlocal timing
+            ready,_,_=select.select([udp,sock],[],[],0)
+            positive=sock in ready and control_reply()
+            if udp in ready:
+                q,src=udp.recvfrom(512)
+                if timing_request(host,q,src):
+                    rx=stamp()
+                    hdr=bytes([(q[0]&0x38)|4,1,2,232])+bytes(8)+b'AIRP'+bytes(8)
+                    udp.sendto(hdr+q[40:48]+struct.pack('!QQ',rx,stamp()),src)
+                    timing+=1
+                    positive=True
+            return positive
+        def push_frame(data,pts):
+            sock.sendall(packet(0,data,int((pts+lead)*2**32),WIDTH,HEIGHT))
+        placeholder=(True,0,0,WIDTH,HEIGHT,'SYNTHETIC')
+        with contextlib.closing(frames_from(enc,monitors,layout,placeholder,fps,bitrate,cancel)) as warmup:
+            first=next(warmup,None)
+            if not first or cancel.is_set(): return
+            config,_=first
+            sock.sendall(req+payload+packet(1,config,stamp(),WIDTH,HEIGHT))
+            until=time.monotonic()+4
+            # This receiver does not return HTTP 200 for a normal legacy
+            # session. Send only generated black frames until it begins
+            # exchanging clock packets. Explicit refusal always aborts.
+            for i,(_,frame) in enumerate(itertools.chain((first,),warmup)):
+                if cancel.is_set(): return
+                if service_io(): break
+                if time.monotonic()>until:
+                    raise Reject('No confirmed Apple TV session. Only a black test pattern was sent.')
+                if i%fps==0: sock.sendall(packet(2,b'',0,WIDTH,HEIGHT))
+                push_frame(frame,time.monotonic()-start)
+            else: return
+        if cancel.is_set(): return
+        # Recheck advertised access settings before sending any desktop pixels.
+        receiver_policy(host,caps(host,7000,'server-info'))
+        with contextlib.closing(frames_from(enc,monitors,layout,display,fps,bitrate,cancel)) as frames:
             first=next(frames,None)
             if not first or cancel.is_set(): return
-            config, _ = first
-            # SPS/PPS are codec metadata, never desktop pixels. Wait for the
-            # receiver's full positive reply before any captured frame is sent.
-            sock.sendall(req+payload+packet(1,config,stamp(),WIDTH,HEIGHT))
-            require_accepted(sock.recv)
-            if cancel.is_set(): return
+            config,_=first
+            service_io()
+            sock.sendall(packet(1,config,stamp(),WIDTH,HEIGHT))
             print(f'Connected: 720p / {fps} fps. No audio or recording.',flush=True)
             media_start=time.monotonic()
             pts_base=media_start-start
             try:
-                import itertools
                 for i,(c,f) in enumerate(itertools.chain((first,),frames)):
                     if cancel.is_set(): break
                     if c!=config: raise Reject('Video format changed. Restart the stream.')
                     if monitors()!=layout: raise Reject('Display layout changed. Sharing stopped.')
-                    ready,_,_=select.select([udp,sock],[],[],0)
-                    if sock in ready and not sock.recv(4096): raise Reject('Apple TV ended the stream.')
-                    if udp in ready:
-                        q,src=udp.recvfrom(512)
-                        if src==(host,7011) and len(q)==48 and q[0] in (0x1b,0x23):
-                            rx=stamp()
-                            hdr=bytes([(q[0]&0x38)|4,1,2,232])+bytes(8)+b'AIRP'+bytes(8)
-                            udp.sendto(hdr+q[40:48]+struct.pack('!QQ',rx,stamp()),src)
-                            timing+=1
+                    service_io()
                     if i%fps==0: sock.sendall(packet(2,b'',0,WIDTH,HEIGHT))
                     now=time.monotonic()-start
                     target=pts_base+i/fps
@@ -328,7 +381,7 @@ def run(args,cancel):
                         pts_base+=late
                         target=now
                         resyncs+=1
-                    sock.sendall(packet(0,f,int((target+lead)*2**32),WIDTH,HEIGHT))
+                    push_frame(f,target)
                     count+=1
                     cancel.wait(max(0,media_start+(i+1)/fps-time.monotonic()))
             finally:
