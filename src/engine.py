@@ -1,0 +1,361 @@
+"""Windows Apple TV 2 video sender, derived from the ScreenSwitch pilot."""
+import argparse
+import ctypes
+import ipaddress
+import plistlib
+import queue
+import re
+import secrets
+import select
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+WIDTH, HEIGHT = 1280, 720
+class Reject(ValueError): pass
+
+def private_host(value):
+    try: address=ipaddress.IPv4Address(value.strip())
+    except ValueError: raise Reject('Enter the local IPv4 address from Apple TV network settings.') from None
+    if not any(address in ipaddress.IPv4Network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')):
+        raise Reject('Only private home-network IPv4 addresses are allowed.')
+    return str(address)
+
+def select_display(layout, mode):
+    if mode == 'extend':
+        choices=[r for r in layout if not r[0]]
+        if len(layout)!=2 or len(choices)!=1:
+            raise Reject('Extend requires exactly two Windows displays. Check Settings > System > Display.')
+    elif mode == 'mirror':
+        choices=[r for r in layout if r[0]]
+    else: raise Reject('Unknown display mode.')
+    if len(choices)!=1: raise Reject('Cannot identify the screen to share.')
+    return choices[0]
+
+def packet(kind, data, ntp, width, height):
+    h=bytearray(128)
+    struct.pack_into('<IHHQ',h,0,len(data),kind,0x1e if kind==2 else 6,ntp)
+    if kind in (0,1):
+        struct.pack_into('<ff',h,16,width,height)
+        struct.pack_into('<ff',h,40,width,height)
+    if kind == 1: struct.pack_into('<ff',h,56,width,height)
+    return bytes(h)+data
+
+def truthy(value):
+    return value is not None and str(value).lower() not in ('0','false','')
+
+def allowed(info):
+    if not isinstance(info,dict) or info.get('model') != 'AppleTV2,1':
+        raise Reject('The receiver did not identify itself as Apple TV 2 (A1378).')
+    values=[info[k] for k in ('statusFlags','flags','sf') if k in info]
+    flags=0
+    try:
+        if not values: raise ValueError()
+        for value in values:
+            if isinstance(value,int) and not isinstance(value,bool): n=value
+            elif isinstance(value,str): n=int(value,0)
+            else: raise ValueError()
+            if n<0: raise ValueError()
+            flags|=n
+    except ValueError:
+        raise Reject('Cannot verify the receiver access policy. No video sent.') from None
+    if flags & (0x8 | 0x80 | 0x200) or any(truthy(info.get(k)) for k in ('passwordRequired','pw','acl','act')):
+        raise Reject('The receiver requires authentication or restricted access. No video sent.')
+
+def dns_airplay(data):
+    """Read bounded TXT data in a DNS reply for an AirPlay service instance."""
+    service = (b'_airplay',b'_tcp',b'local')
+    def name_at(pos):
+        visited=set()
+        labels=[]
+        end=None
+        while True:
+            if pos>=len(data) or pos in visited or len(visited)>=128: raise ValueError('Invalid DNS name')
+            visited.add(pos)
+            size=data[pos]
+            pos+=1
+            if size==0: return tuple(labels),pos if end is None else end
+            if size&192==192:
+                if pos>=len(data): raise ValueError('Truncated DNS pointer')
+                if end is None: end=pos+1
+                pos=((size&63)<<8)|data[pos]
+            else:
+                if size>63 or pos+size>len(data): raise ValueError('Truncated DNS label')
+                labels.append(data[pos:pos+size].lower())
+                pos+=size
+    if len(data)<12: raise ValueError('Truncated DNS header')
+    _,flags,qd,ans,ns,ar=struct.unpack_from('!6H',data)
+    if not flags&0x8000 or flags&0x020f or qd+ans+ns+ar>128: raise ValueError('Unexpected DNS reply')
+    p=12
+    for _ in range(qd):
+        _,p=name_at(p)
+        p+=4
+    found=[]
+    for _ in range(ans+ns+ar):
+        name,p=name_at(p)
+        if p+10>len(data): raise ValueError('Truncated resource header')
+        kind,cls,ttl,size=struct.unpack_from('!HHIH',data,p)
+        p+=10
+        end=p+size
+        if end>len(data): raise ValueError('Truncated resource data')
+        if kind==16 and cls&0x7fff==1 and ttl and name[1:]==service:
+            keys={}
+            while p<end:
+                size=data[p]
+                p+=1
+                if p+size>end: raise ValueError('Truncated TXT field')
+                key,sep,val=data[p:p+size].partition(b'=')
+                p+=size
+                if not sep: continue
+                key=key.decode('ascii').lower()
+                if key in keys: raise ValueError('Ambiguous TXT data')
+                keys[key]=val.decode('ascii',errors='replace')
+            found.append(keys)
+        p=end
+    return found
+
+def receiver_policy(host, info):
+    if not isinstance(info,dict) or info.get('model')!='AppleTV2,1':
+        raise Reject('The receiver did not identify itself as Apple TV 2 (A1378).')
+    # This generation can announce different IDs for Wi-Fi, Ethernet and
+    # mirroring. Ask only the chosen address, match source and model, and
+    # deny if any matching records report that access is restricted.
+    query=bytes.fromhex('000000000001000000000000')+b'\x08_airplay\x04_tcp\x05local\x00'+struct.pack('!HH',12,0x8001)
+    until=time.monotonic()+1.4
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+        sock.sendto(query,(host,5353))
+        while time.monotonic()<until:
+            sock.settimeout(max(.01,until-time.monotonic()))
+            try: data,src=sock.recvfrom(8192)
+            except TimeoutError: break
+            if src!=(host,5353): continue
+            try: services=dns_airplay(data)
+            except ValueError: continue
+            matching=[txt for txt in services if txt.get('model')==info['model']]
+            if not matching: continue
+            if any(k in info for k in ('flags','statusFlags','sf')): allowed(info)
+            if info.get('passwordRequired') or truthy(info.get('pw')): raise Reject('Receiver authentication required.')
+            for txt in matching: allowed({**info,**txt})
+            return
+    raise Reject('Could not verify AirPlay access settings over local mDNS. No video sent.')
+
+def require_accepted(read):
+    raw=bytearray()
+    until=time.monotonic()+3
+    while not (raw.endswith(b'\r\n\r\n') or raw.endswith(b'\n\n')):
+        if len(raw)>=8192 or time.monotonic()>until:
+            raise Reject('The receiver did not confirm the stream.')
+        part=read(1)
+        if not part: raise EOFError('Receiver closed the setup connection.')
+        raw.extend(part)
+    if not re.match(rb'^HTTP/1\.[01] 2\d\d(?:[ \r\n])',raw):
+        raise Reject('The receiver refused the stream. No video sent.')
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):
+        return None
+def caps(host, port, path):
+    req=urllib.request.Request(f'http://{host}:{port}/{path}')
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+    with opener.open(req,timeout=4) as f:
+        raw=f.read(32769)
+    if len(raw)>32768: raise ValueError('Oversize capabilities')
+    return plistlib.loads(raw)
+
+
+def windows_monitors():
+    from ctypes import wintypes as wt
+    u=ctypes.windll.user32
+    try: u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except (AttributeError,OSError): u.SetProcessDPIAware()
+    class MI(ctypes.Structure):
+        _fields_=[('size',wt.DWORD),('rect',wt.RECT),('work',wt.RECT),('flags',wt.DWORD),('name',wt.WCHAR*32)]
+    u.GetMonitorInfoW.argtypes=[wt.HANDLE,ctypes.POINTER(MI)]
+    cbtype=ctypes.WINFUNCTYPE(wt.BOOL,wt.HANDLE,wt.HDC,ctypes.POINTER(wt.RECT),wt.LPARAM)
+    u.EnumDisplayMonitors.argtypes=[wt.HDC,ctypes.POINTER(wt.RECT),cbtype,wt.LPARAM]
+    def monitors():
+        result=[]
+        @cbtype
+        def cb(handle,dc,rect,param):
+            info=MI()
+            info.size=ctypes.sizeof(info)
+            if u.GetMonitorInfoW(handle,ctypes.byref(info)):
+                r=info.rect
+                result.append((bool(info.flags&1),r.left,r.top,r.right-r.left,r.bottom-r.top,info.name))
+            return True
+        if not u.EnumDisplayMonitors(None,None,cb,0): raise OSError('Display enumeration failed')
+        return sorted(result, key=lambda m:m[-1])
+    return monitors
+
+def frames_from(enc,monitors,layout,display,fps,bitrate,cancel):
+    _,x,y,width,height,_=display
+    if not (320<=width<=7680 and 240<=height<=4320): raise Reject('Display size unsupported.')
+    params=[str(enc),'-nostdin','-loglevel','error','-f','gdigrab','-framerate',str(fps),
+            '-draw_mouse','1','-offset_x',str(x),'-offset_y',str(y),'-video_size',f'{width}x{height}','-i','desktop','-an','-vf',
+            'scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1',
+            '-c:v','libx264','-threads','2','-preset','superfast','-tune','zerolatency','-profile:v','main','-level:v','3.1',
+            '-pix_fmt','yuv420p','-g',str(fps),'-bf','0','-x264-params','aud=1:repeat-headers=1:scenecut=0:cabac=1',
+            '-maxrate',f'{bitrate}k','-bufsize','700k','-flush_packets','1','-f','h264','pipe:1']
+    q=queue.Queue(6)
+    stop=threading.Event()
+    with subprocess.Popen(params,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+        def emit(x):
+            while not stop.is_set():
+                try: q.put(x,timeout=.15); return True
+                except queue.Full: pass
+            return False
+        def pump():
+            pat=re.compile(rb'\x00\x00(?:\x00)?\x01\x09')
+            buf=b''
+            try:
+                while not stop.is_set():
+                    chunk=proc.stdout.read1(16384)
+                    if not chunk:
+                        if buf: emit(buf)
+                        break
+                    buf+=chunk
+                    matches=list(pat.finditer(buf))
+                    if len(matches)>1:
+                        offsets=[m.start() for m in matches]
+                        for a,b in zip(offsets,offsets[1:]):
+                            if not emit(buf[a:b]): return
+                        buf=buf[offsets[-1]:]
+                    if len(buf)>1024*1024: raise ValueError('Access unit too large')
+            except Exception as e: emit(e)
+            finally: emit(None)
+        t=threading.Thread(target=pump,daemon=True)
+        t.start()
+        config=None
+        try:
+            until=time.monotonic()+6
+            while not cancel.is_set():
+                if monitors()!=layout: raise Reject('Display layout changed. Sharing stopped.')
+                try: raw=q.get(timeout=.2)
+                except queue.Empty:
+                    if time.monotonic()>until: raise Reject('FFmpeg is not producing video. Check the encoder and display.')
+                    continue
+                until=time.monotonic()+5
+                if raw is None: raise Reject('FFmpeg capture stopped unexpectedly.')
+                if isinstance(raw,Exception): raise raw
+                nals=[n for n in re.split(rb'\x00\x00(?:\x00)?\x01',raw) if n]
+                sps=next((n for n in nals if n[0]&31==7),None)
+                pps=next((n for n in nals if n[0]&31==8),None)
+                if sps and pps:
+                    config=bytes([1,*sps[1:4],255,225])+struct.pack('!H',len(sps))+sps+b'\x01'+struct.pack('!H',len(pps))+pps
+                if not config: continue
+                if any(1<=n[0]&31<=5 for n in nals):
+                    yield config,b''.join(struct.pack('!I',len(n))+n for n in nals if n[0]&31 not in (7,8))
+        finally:
+            stop.set()
+            if proc.poll() is None: proc.kill()
+            t.join(timeout=2)
+
+
+def run(args,cancel):
+    host=private_host(args.host)
+    receiver_policy(host,caps(host,7000,'server-info'))
+    capability=caps(host,7100,'stream.xml')
+    if not isinstance(capability,dict) or (capability.get('width'),capability.get('height'))!=(WIDTH,HEIGHT):
+        raise Reject('The receiver did not offer the supported 720p mode.')
+    if args.check:
+        print('Apple TV 2 found; 720p supported. No capture started.',flush=True)
+        return
+    enc=Path(args.encoder)
+    if not enc.is_file(): raise Reject('Select ffmpeg.exe first.')
+    monitors=windows_monitors()
+    layout=monitors()
+    display=select_display(layout,args.mode)
+    print('Selected display: '+str(display[-1]),flush=True)
+    receiver_policy(host,caps(host,7000,'server-info'))
+    # Use the sender MAC, as in the tested pilot, for legacy receiver compatibility.
+    import uuid
+    device=uuid.getnode()
+    fps,lead=(30,.085) if args.preset=='smooth' else (20,.12)
+    payload=plistlib.dumps(dict(deviceID=device,sessionID=secrets.randbelow(2**31),
+        version=str(capability.get('version','')),latencyMs=int(lead*1000),fpsInfo=[],timestampInfo=[]),
+        fmt=plistlib.FMT_BINARY)
+    req=(f'POST /stream HTTP/1.1\r\nHost: {host}:7100\r\n'
+         f'Content-Type: application/x-apple-binary-plist\r\nContent-Length: {len(payload)}\r\n'
+         f'X-Apple-Device-ID: 0x{device:012x}\r\nUser-Agent: ScreenSwitch/0.1\r\nConnection: keep-alive\r\n\r\n').encode('ascii')
+    with socket.create_connection((host,7100),timeout=3) as sock, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+        if cancel.is_set(): return
+        sock.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+        udp.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+        udp.bind((sock.getsockname()[0],7010))
+        udp.setblocking(False)
+        start=time.monotonic()
+        count=timing=resyncs=0
+        max_late=0.
+        def stamp(): return int((time.monotonic()-start)*2**32)
+        with __import__('contextlib').closing(frames_from(enc,monitors,layout,display,fps,2200 if fps==30 else 1600,cancel)) as frames:
+            first=next(frames,None)
+            if not first or cancel.is_set(): return
+            config, _ = first
+            # SPS/PPS are codec metadata, never desktop pixels. Wait for the
+            # receiver's full positive reply before any captured frame is sent.
+            sock.sendall(req+payload+packet(1,config,stamp(),WIDTH,HEIGHT))
+            require_accepted(sock.recv)
+            if cancel.is_set(): return
+            print(f'Connected: 720p / {fps} fps. No audio or recording.',flush=True)
+            media_start=time.monotonic()
+            pts_base=media_start-start
+            try:
+                import itertools
+                for i,(c,f) in enumerate(itertools.chain((first,),frames)):
+                    if cancel.is_set(): break
+                    if c!=config: raise Reject('Video format changed. Restart the stream.')
+                    if monitors()!=layout: raise Reject('Display layout changed. Sharing stopped.')
+                    ready,_,_=select.select([udp,sock],[],[],0)
+                    if sock in ready and not sock.recv(4096): raise Reject('Apple TV ended the stream.')
+                    if udp in ready:
+                        q,src=udp.recvfrom(512)
+                        if src==(host,7011) and len(q)==48 and q[0] in (0x1b,0x23):
+                            rx=stamp()
+                            hdr=bytes([(q[0]&0x38)|4,1,2,232])+bytes(8)+b'AIRP'+bytes(8)
+                            udp.sendto(hdr+q[40:48]+struct.pack('!QQ',rx,stamp()),src)
+                            timing+=1
+                    if i%fps==0: sock.sendall(packet(2,b'',0,WIDTH,HEIGHT))
+                    now=time.monotonic()-start
+                    target=pts_base+i/fps
+                    late=now-target
+                    max_late=max(max_late,late)
+                    if late>.05:
+                        pts_base+=late
+                        target=now
+                        resyncs+=1
+                    sock.sendall(packet(0,f,int((target+lead)*2**32),WIDTH,HEIGHT))
+                    count+=1
+                    cancel.wait(max(0,media_start+(i+1)/fps-time.monotonic()))
+            finally:
+                print(f'Frames: {count}; clock replies: {timing}; resyncs: {resyncs}; max sender lateness: {max_late*1000:.1f} ms.',flush=True)
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--host',required=True)
+    parser.add_argument('--encoder',default='')
+    parser.add_argument('--mode',choices=('extend','mirror'),default='extend')
+    parser.add_argument('--preset',choices=('smooth','stable'),default='smooth')
+    parser.add_argument('--check',action='store_true')
+    args=parser.parse_args()
+    cancel=threading.Event()
+    def listen():
+        if sys.stdin is not None:
+            try: sys.stdin.buffer.raw.read(1)
+            except (AttributeError,OSError): return
+            cancel.set()
+    if not args.check: threading.Thread(target=listen,daemon=True).start()
+    try: run(args,cancel)
+    except Reject as err: print(f'Error: {err}',flush=True); return 2
+    except (OSError,ValueError,EOFError,plistlib.InvalidFileException):
+        if cancel.is_set(): return 0
+        print('Error: connection, receiver response, or capture failed. Check network and Apple TV settings.',flush=True)
+        return 2
+    return 0
+
+if __name__=='__main__': raise SystemExit(main())
+

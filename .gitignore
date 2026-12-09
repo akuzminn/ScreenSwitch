@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.exe
+*.lnk
+*.zip
+*.log
+build/
+dist/
+*.spec
+.venv/
+settings.txt
